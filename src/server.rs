@@ -13,7 +13,8 @@ pub struct ProxyServer {
 }
 
 impl ProxyServer {
-    pub fn new(manager: Arc<ServerManager>) -> Self {
+    #[must_use]
+    pub const fn new(manager: Arc<ServerManager>) -> Self {
         Self { manager }
     }
 
@@ -21,7 +22,7 @@ impl ProxyServer {
         let id = request.id.clone().unwrap_or(Value::Null);
 
         match request.method.as_str() {
-            "initialize" => self.handle_initialize(id, request.params).await,
+            "initialize" => handle_initialize(id, request.params.as_ref()),
             "ping" => ok_response(id, json!({})),
             "tools/list" => self.handle_tools_list(id).await,
             "tools/call" => self.handle_tools_call(id, request.params).await,
@@ -30,32 +31,6 @@ impl ProxyServer {
             "prompts/list" => ok_response(id, json!({ "prompts": [] })),
             other => error_response(id, -32601, format!("Method not found: {other}")),
         }
-    }
-
-    async fn handle_initialize(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
-        let requested = params
-            .as_ref()
-            .and_then(|p| p.get("protocolVersion"))
-            .and_then(|v| v.as_str());
-
-        let version = match requested {
-            Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v,
-            _ => DEFAULT_PROTOCOL_VERSION,
-        };
-
-        ok_response(
-            id,
-            json!({
-                "protocolVersion": version,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "ephemeral-mcp-proxy",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        )
     }
 
     async fn handle_tools_list(&self, id: Value) -> JsonRpcResponse {
@@ -159,14 +134,17 @@ impl ProxyServer {
         let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
             return error_response(id, -32602, "Missing required parameter: name".to_string());
         };
-        let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let arguments = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
 
         match tool_name {
             "list_servers" => {
                 let summaries = self.manager.list_servers().await;
-                let text = serde_json::to_string_pretty(&summaries)
-                    .unwrap_or_else(|_| "[]".to_string());
-                tool_text_response(id, text, false)
+                let text =
+                    serde_json::to_string_pretty(&summaries).unwrap_or_else(|_| "[]".to_string());
+                tool_text_response(id, &text, false)
             }
             "get_server_tools" => {
                 let Some(server) = arguments.get("server").and_then(|v| v.as_str()) else {
@@ -178,16 +156,16 @@ impl ProxyServer {
                 };
                 let refresh = arguments
                     .get("refresh")
-                    .and_then(|v| v.as_bool())
+                    .and_then(Value::as_bool)
                     .unwrap_or(false);
 
                 match self.manager.get_server_tools(server, refresh).await {
                     Ok(tools) => {
                         let text = serde_json::to_string_pretty(&tools)
                             .unwrap_or_else(|_| "[]".to_string());
-                        tool_text_response(id, text, false)
+                        tool_text_response(id, &text, false)
                     }
-                    Err(err_msg) => tool_text_response(id, err_msg, true),
+                    Err(err_msg) => tool_text_response(id, &err_msg, true),
                 }
             }
             "call_server_tool" => {
@@ -212,7 +190,7 @@ impl ProxyServer {
 
                 match self.manager.call_server_tool(server, name, tool_args).await {
                     Ok(result) => ok_response(id, result),
-                    Err(err_msg) => tool_text_response(id, err_msg, true),
+                    Err(err_msg) => tool_text_response(id, &err_msg, true),
                 }
             }
             other => error_response(id, -32601, format!("Unknown tool: {other}")),
@@ -283,7 +261,6 @@ impl ProxyServer {
 
             match serde_json::from_value::<JsonRpcRequest>(parsed) {
                 Ok(req) => {
-                    // Notifications carry no `id` and expect no response.
                     if req.id.is_none() {
                         continue;
                     }
@@ -291,8 +268,7 @@ impl ProxyServer {
                     write_json_line(&mut stdout, &resp).await?;
                 }
                 Err(e) => {
-                    let resp =
-                        error_response(Value::Null, -32600, format!("Invalid Request: {e}"));
+                    let resp = error_response(Value::Null, -32600, format!("Invalid Request: {e}"));
                     write_json_line(&mut stdout, &resp).await?;
                 }
             }
@@ -302,7 +278,32 @@ impl ProxyServer {
     }
 }
 
-async fn write_json_line<T: serde::Serialize>(
+fn handle_initialize(id: Value, params: Option<&Value>) -> JsonRpcResponse {
+    let requested = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(|v| v.as_str());
+
+    let version = match requested {
+        Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v,
+        _ => DEFAULT_PROTOCOL_VERSION,
+    };
+
+    ok_response(
+        id,
+        json!({
+            "protocolVersion": version,
+            "capabilities": {
+                "tools": {}
+            },
+            "serverInfo": {
+                "name": "ephemeral-mcp-proxy",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }),
+    )
+}
+
+async fn write_json_line<T: serde::Serialize + Sync>(
     stdout: &mut tokio::io::Stdout,
     value: &T,
 ) -> Result<()> {
@@ -335,7 +336,7 @@ fn error_response(id: Value, code: i64, message: String) -> JsonRpcResponse {
     }
 }
 
-fn tool_text_response(id: Value, text: String, is_error: bool) -> JsonRpcResponse {
+fn tool_text_response(id: Value, text: &str, is_error: bool) -> JsonRpcResponse {
     ok_response(
         id,
         json!({

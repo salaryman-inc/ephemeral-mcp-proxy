@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,18 +47,14 @@ pub struct JsonRpcError {
 
 #[derive(Debug, Clone)]
 pub enum TransportError {
-    /// Upstream could not be reached, session expired, or process died.
-    /// Caller should drop this transport and may reconnect on demand.
     ConnectionLost(String),
-    /// Upstream responded cleanly with a protocol/application error.
     Protocol(String),
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TransportError::ConnectionLost(msg) => write!(f, "{msg}"),
-            TransportError::Protocol(msg) => write!(f, "{msg}"),
+            Self::ConnectionLost(msg) | Self::Protocol(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -65,8 +62,8 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 pub enum UpstreamTransport {
-    Stdio(StdioTransport),
-    Http(HttpTransport),
+    Stdio(Box<StdioTransport>),
+    Http(Box<HttpTransport>),
 }
 
 impl UpstreamTransport {
@@ -80,11 +77,14 @@ impl UpstreamTransport {
                 args,
                 env,
                 cwd,
-            } => UpstreamTransport::Stdio(
-                StdioTransport::spawn(command, args, env, cwd.as_deref())?,
-            ),
+            } => Self::Stdio(Box::new(StdioTransport::spawn(
+                command,
+                args,
+                env,
+                cwd.as_deref(),
+            )?)),
             ResolvedTransport::Http { url, headers } => {
-                UpstreamTransport::Http(HttpTransport::new(url, headers, connect_timeout)?)
+                Self::Http(Box::new(HttpTransport::new(url, headers, connect_timeout)?))
             }
         };
 
@@ -116,11 +116,10 @@ impl UpstreamTransport {
             .unwrap_or(PREFERRED_PROTOCOL_VERSION)
             .to_string();
 
-        if let UpstreamTransport::Http(http) = self {
+        if let Self::Http(http) = self {
             http.set_protocol_version(negotiated_version).await;
         }
 
-        // Send notifications/initialized per MCP spec (best-effort for quirky servers)
         let _ = self
             .notify("notifications/initialized", None, timeout)
             .await;
@@ -130,8 +129,8 @@ impl UpstreamTransport {
 
     pub async fn is_alive(&self) -> bool {
         match self {
-            UpstreamTransport::Stdio(stdio) => stdio.is_alive().await,
-            UpstreamTransport::Http(_) => true,
+            Self::Stdio(stdio) => stdio.is_alive().await,
+            Self::Http(_) => true,
         }
     }
 
@@ -142,8 +141,8 @@ impl UpstreamTransport {
         timeout: Duration,
     ) -> Result<Value, TransportError> {
         match self {
-            UpstreamTransport::Stdio(stdio) => stdio.request(method, params, timeout).await,
-            UpstreamTransport::Http(http) => http.request(method, params, timeout).await,
+            Self::Stdio(stdio) => stdio.request(method, params, timeout).await,
+            Self::Http(http) => http.request(method, params, timeout).await,
         }
     }
 
@@ -154,15 +153,15 @@ impl UpstreamTransport {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         match self {
-            UpstreamTransport::Stdio(stdio) => stdio.notify(method, params).await,
-            UpstreamTransport::Http(http) => http.notify(method, params, timeout).await,
+            Self::Stdio(stdio) => stdio.notify(method, params).await,
+            Self::Http(http) => http.notify(method, params, timeout).await,
         }
     }
 
     pub async fn close(&mut self) {
         match self {
-            UpstreamTransport::Stdio(stdio) => stdio.close().await,
-            UpstreamTransport::Http(_) => {}
+            Self::Stdio(stdio) => stdio.close().await,
+            Self::Http(_) => {}
         }
     }
 }
@@ -200,9 +199,13 @@ impl StdioTransport {
 
         #[cfg(windows)]
         {
-            // CREATE_NO_WINDOW prevents flashing console windows when spawning .cmd/node tools.
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -231,7 +234,6 @@ impl StdioTransport {
                             guard.push_str(&chunk);
                             if guard.len() > MAX_STDERR_BYTES {
                                 let trim_at = guard.len() - MAX_STDERR_BYTES;
-                                // Advance to a valid UTF-8 char boundary
                                 let mut idx = trim_at;
                                 while idx < guard.len() && !guard.is_char_boundary(idx) {
                                     idx += 1;
@@ -262,8 +264,7 @@ impl StdioTransport {
     }
 
     async fn stderr_suffix(&self) -> String {
-        let tail = self.stderr_tail.lock().await;
-        let trimmed = tail.trim();
+        let trimmed = self.stderr_tail.lock().await.trim().to_string();
         if trimmed.is_empty() {
             String::new()
         } else {
@@ -271,25 +272,21 @@ impl StdioTransport {
         }
     }
 
-    pub async fn notify(
-        &self,
-        method: &str,
-        params: Option<Value>,
-    ) -> Result<(), TransportError> {
+    pub async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), TransportError> {
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: None,
             method: method.to_string(),
             params,
         };
-        let payload = serde_json::to_string(&req)
-            .map_err(|e| TransportError::Protocol(format!("Failed to serialize notification: {e}")))?;
+        let payload = serde_json::to_string(&req).map_err(|e| {
+            TransportError::Protocol(format!("Failed to serialize notification: {e}"))
+        })?;
 
         let mut io = self.io.lock().await;
-        io.stdin
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|e| TransportError::ConnectionLost(format!("Failed to write to stdin: {e}")))?;
+        io.stdin.write_all(payload.as_bytes()).await.map_err(|e| {
+            TransportError::ConnectionLost(format!("Failed to write to stdin: {e}"))
+        })?;
         io.stdin
             .write_all(b"\n")
             .await
@@ -298,6 +295,7 @@ impl StdioTransport {
             .flush()
             .await
             .map_err(|e| TransportError::ConnectionLost(format!("Failed to flush stdin: {e}")))?;
+        drop(io);
         Ok(())
     }
 
@@ -362,15 +360,12 @@ impl StdioTransport {
                     continue;
                 }
 
-                let parsed: Value = match serde_json::from_str(trimmed) {
-                    Ok(v) => v,
-                    Err(_) => continue,
+                let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
                 };
 
-                // Skip server notifications / requests that don't carry our matching id
-                match parsed.get("id") {
-                    Some(resp_id) if *resp_id == id_val => {}
-                    _ => continue,
+                if parsed.get("id") != Some(&id_val) {
+                    continue;
                 }
 
                 if let Some(err) = parsed.get("error") {
@@ -378,13 +373,13 @@ impl StdioTransport {
                         .get("message")
                         .and_then(|m| m.as_str())
                         .unwrap_or("Unknown JSON-RPC error");
-                    let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32603);
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
                     return Err(TransportError::Protocol(format!(
                         "Upstream error (code {code}): {msg}"
                     )));
                 }
 
-                return Ok(parsed.get("result").cloned().unwrap_or(json!({})));
+                return Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})));
             }
         })
         .await;
@@ -408,24 +403,34 @@ impl StdioTransport {
 
     pub async fn close(&mut self) {
         if let Some(pid) = self.pid {
-            kill_process_tree(pid);
+            kill_process_tree(pid, false);
         }
         let mut child = self.child.lock().await;
+        #[cfg(unix)]
+        {
+            if matches!(child.try_wait(), Ok(None)) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Some(pid) = self.pid {
+                    kill_process_tree(pid, true);
+                }
+            }
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
+        drop(child);
     }
 }
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            kill_process_tree(pid);
+            kill_process_tree(pid, true);
         }
     }
 }
 
 #[cfg(windows)]
-fn kill_process_tree(pid: u32) {
+fn kill_process_tree(pid: u32, _force: bool) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("taskkill")
@@ -437,8 +442,20 @@ fn kill_process_tree(pid: u32) {
         .status();
 }
 
-#[cfg(not(windows))]
-fn kill_process_tree(_pid: u32) {}
+#[cfg(unix)]
+fn kill_process_tree(pid: u32, force: bool) {
+    let signal = if force { "KILL" } else { "TERM" };
+    let pgid = format!("-{pid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-s", signal, "--", &pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(windows, unix)))]
+fn kill_process_tree(_pid: u32, _force: bool) {}
 
 #[cfg(windows)]
 fn build_command(command: &str, args: &[String]) -> Command {
@@ -446,9 +463,9 @@ fn build_command(command: &str, args: &[String]) -> Command {
     let ext = resolved
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
+        .map(str::to_ascii_lowercase);
 
-    if matches!(ext.as_deref(), Some("cmd") | Some("bat")) {
+    if matches!(ext.as_deref(), Some("cmd" | "bat")) {
         let mut cmd = Command::new("cmd.exe");
         cmd.arg("/D").arg("/C").arg(&resolved).args(args);
         cmd
@@ -470,7 +487,6 @@ fn build_command(command: &str, args: &[String]) -> Command {
 fn resolve_windows_command(command: &str) -> PathBuf {
     let path = Path::new(command);
 
-    // If explicitly pathed or already has an extension, use directly (or check .exe/.cmd/.bat alongside).
     if path.components().count() > 1 || path.extension().is_some() {
         if path.exists() {
             return path.to_path_buf();
@@ -486,7 +502,6 @@ fn resolve_windows_command(command: &str) -> PathBuf {
         return path.to_path_buf();
     }
 
-    // Bare command name (like "npx" or "node"): search PATH preferring .exe, .cmd, .bat
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for ext in ["exe", "cmd", "bat"] {
@@ -520,7 +535,9 @@ impl HttpTransport {
             .connect_timeout(connect_timeout)
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
-            .map_err(|e| TransportError::ConnectionLost(format!("Failed to build HTTP client: {e}")))?;
+            .map_err(|e| {
+                TransportError::ConnectionLost(format!("Failed to build HTTP client: {e}"))
+            })?;
 
         Ok(Self {
             client,
@@ -616,10 +633,7 @@ impl HttpTransport {
             .send()
             .await
             .map_err(|e| {
-                TransportError::ConnectionLost(format!(
-                    "Could not reach {} ({e})",
-                    self.url
-                ))
+                TransportError::ConnectionLost(format!("Could not reach {} ({e})", self.url))
             })?;
 
         let status = resp.status();
@@ -646,8 +660,7 @@ impl HttpTransport {
 
         if !status.is_success() {
             let msg = format!("HTTP {status} from {}: {}", self.url, text.trim());
-            // 404 (expired MCP session) or 502/503/504 indicate a broken/restarted upstream
-            if status.as_u16() == 404 || matches!(status.as_u16(), 502 | 503 | 504) {
+            if status.as_u16() == 404 || matches!(status.as_u16(), 502..=504) {
                 return Err(TransportError::ConnectionLost(msg));
             }
             return Err(TransportError::Protocol(msg));
@@ -673,11 +686,9 @@ impl HttpTransport {
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("Unknown JSON-RPC error");
-            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32603);
-            // Treat "Session not found" JSON-RPC errors as ConnectionLost so we reconnect cleanly
-            if msg.to_ascii_lowercase().contains("session")
-                && msg.to_ascii_lowercase().contains("not found")
-            {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("session") && lower.contains("not found") {
                 return Err(TransportError::ConnectionLost(format!(
                     "Upstream session expired (code {code}): {msg}"
                 )));
@@ -687,12 +698,10 @@ impl HttpTransport {
             )));
         }
 
-        Ok(parsed.get("result").cloned().unwrap_or(json!({})))
+        Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})))
     }
 }
 
-/// Parses an SSE stream (possibly containing multiple events/notifications) and returns
-/// the JSON-RPC response matching `expected_id` (or the last valid JSON-RPC result/error frame).
 pub fn parse_sse_response(body: &str, expected_id: &Value) -> Result<Value, TransportError> {
     let mut current_data = Vec::new();
     let mut fallback: Option<Value> = None;
@@ -755,15 +764,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_multi_event_sse_and_picks_matching_id() {
+    fn parses_multi_event_sse_and_picks_matching_id() -> Result<(), TransportError> {
         let sse = "\
 event: message\n\
 data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n\
 event: message\n\
 data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"ping\"}]}}\n\n";
 
-        let val = parse_sse_response(sse, &Value::from(7)).unwrap();
+        let val = parse_sse_response(sse, &Value::from(7))?;
         assert_eq!(val["id"], 7);
         assert_eq!(val["result"]["tools"][0]["name"], "ping");
+        Ok(())
     }
 }

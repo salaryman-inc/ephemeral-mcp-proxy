@@ -1,6 +1,8 @@
 use anyhow::Result;
+use ephemeral_mcp_proxy::config::expand_path;
 use ephemeral_mcp_proxy::manager::ServerManager;
 use ephemeral_mcp_proxy::server::ProxyServer;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,16 +29,20 @@ fn resolve_config_path() -> Option<PathBuf> {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("ephemeral-mcp-proxy {}", env!("CARGO_PKG_VERSION"));
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "ephemeral-mcp-proxy {}",
+                    env!("CARGO_PKG_VERSION")
+                );
                 std::process::exit(0);
             }
-            _ => return Some(PathBuf::from(arg)),
+            _ => return Some(PathBuf::from(expand_path(&arg))),
         }
     }
 
     if let Ok(env_path) = std::env::var("EPHEMERAL_MCP_CONFIG") {
         if !env_path.trim().is_empty() {
-            return Some(PathBuf::from(env_path));
+            return Some(PathBuf::from(expand_path(&env_path)));
         }
     }
 
@@ -55,13 +61,30 @@ async fn main() -> Result<()> {
 
     let shutdown_manager = Arc::clone(&manager);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            shutdown_manager.shutdown().await;
-            std::process::exit(0);
-        }
+        wait_for_shutdown_signal().await;
+        shutdown_manager.shutdown().await;
+        std::process::exit(0);
     });
 
     let result = server.run_stdio().await;
     manager.shutdown().await;
     result
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }

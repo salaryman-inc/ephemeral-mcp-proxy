@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,7 +34,7 @@ pub struct ServerSummary {
 enum ConnectionState {
     Idle,
     Connected {
-        transport: UpstreamTransport,
+        transport: Box<UpstreamTransport>,
         tools: Vec<ToolDefinition>,
     },
     Offline {
@@ -49,7 +49,7 @@ struct ServerEntry {
 }
 
 impl ServerEntry {
-    fn new(name: String, config: ServerConfig) -> Self {
+    const fn new(name: String, config: ServerConfig) -> Self {
         Self {
             name,
             config,
@@ -121,7 +121,10 @@ impl ServerEntry {
             }
         };
 
-        self.state = ConnectionState::Connected { transport, tools };
+        self.state = ConnectionState::Connected {
+            transport: Box::new(transport),
+            tools,
+        };
         Ok(())
     }
 
@@ -146,7 +149,9 @@ impl ServerEntry {
 
         match &self.state {
             ConnectionState::Connected { tools, .. } => Ok(tools.clone()),
-            _ => Err(self.format_offline_error("Not connected")),
+            ConnectionState::Idle | ConnectionState::Offline { .. } => {
+                Err(self.format_offline_error("Not connected"))
+            }
         }
     }
 
@@ -166,16 +171,15 @@ impl ServerEntry {
                     .request("tools/call", Some(params.clone()), tool_timeout)
                     .await
             }
-            _ => Err(TransportError::ConnectionLost("Not connected".to_string())),
+            ConnectionState::Idle | ConnectionState::Offline { .. } => {
+                Err(TransportError::ConnectionLost("Not connected".to_string()))
+            }
         };
 
         match first_attempt {
             Ok(result) => Ok(result),
             Err(TransportError::Protocol(msg)) => Err(msg),
             Err(TransportError::ConnectionLost(err_msg)) => {
-                // If we reused an existing connection (e.g., Unreal restarted mid-session
-                // and invalidated Mcp-Session-Id, or a stdio server exited), reconnect once
-                // and retry transparently.
                 if was_already_connected {
                     self.connect_fresh().await?;
                     let retry = match &self.state {
@@ -184,7 +188,9 @@ impl ServerEntry {
                                 .request("tools/call", Some(params), tool_timeout)
                                 .await
                         }
-                        _ => Err(TransportError::ConnectionLost("Not connected".to_string())),
+                        ConnectionState::Idle | ConnectionState::Offline { .. } => {
+                            Err(TransportError::ConnectionLost("Not connected".to_string()))
+                        }
                     };
 
                     match retry {
@@ -212,7 +218,7 @@ impl ServerEntry {
 
 async fn fetch_all_tools(
     transport: &UpstreamTransport,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Result<Vec<ToolDefinition>, TransportError> {
     let mut all_tools = Vec::new();
     let mut cursor: Option<String> = None;
@@ -305,8 +311,6 @@ impl ServerManager {
         })
     }
 
-    /// Reloads the config file if its modification timestamp changed.
-    /// Keeps unaffected already-connected servers alive; drops removed or modified ones.
     pub async fn reload_if_changed(&self) {
         let Some(path) = &self.config_path else {
             return;
@@ -334,16 +338,9 @@ impl ServerManager {
         {
             let mut map = self.entries.write().await;
 
-            // Remove deleted or disabled servers
             let to_remove: Vec<String> = map
                 .keys()
-                .filter(|name| {
-                    new_cfg
-                        .mcp_servers
-                        .get(*name)
-                        .map(|c| !c.enabled)
-                        .unwrap_or(true)
-                })
+                .filter(|name| new_cfg.mcp_servers.get(*name).is_none_or(|c| !c.enabled))
                 .cloned()
                 .collect();
 
@@ -353,7 +350,6 @@ impl ServerManager {
                 }
             }
 
-            // Insert new servers or replace ones whose config changed
             for (name, server_cfg) in new_cfg.mcp_servers {
                 if !server_cfg.enabled {
                     continue;

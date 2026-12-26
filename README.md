@@ -74,7 +74,22 @@ Create a JSON config file (for example `~/.config/ephemeral-mcp-proxy/config.jso
 
 ## Registering in an MCP Client
 
-Pass the config path as the first argument (or set `EPHEMERAL_MCP_CONFIG`):
+Works identically on **Windows, macOS, and Linux** (`~/` and `${ENV_VAR}` paths are expanded automatically). Pass the config path as the first argument (or set `EPHEMERAL_MCP_CONFIG`):
+
+**macOS / Linux:**
+
+```json
+{
+  "mcpServers": {
+    "ephemeral-mcp-proxy": {
+      "command": "ephemeral-mcp-proxy",
+      "args": ["~/.config/ephemeral-mcp-proxy/config.json"]
+    }
+  }
+}
+```
+
+**Windows:**
 
 ```json
 {

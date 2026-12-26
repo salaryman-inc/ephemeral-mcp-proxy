@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use ephemeral_mcp_proxy::config::ServerConfig;
 use ephemeral_mcp_proxy::manager::ServerManager;
 use ephemeral_mcp_proxy::server::ProxyServer;
@@ -6,16 +7,142 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-/// Spawns a tiny Streamable HTTP MCP mock server that validates `Mcp-Session-Id`
-/// and responds in SSE format for `tools/call` and JSON for `initialize`/`tools/list`.
+fn build_mock_response(
+    method: &str,
+    id: Option<&Value>,
+    body: &Value,
+    incoming_sid: Option<&str>,
+    session_id: &str,
+) -> (&'static str, &'static str, String) {
+    match method {
+        "initialize" => (
+            "200 OK",
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "mock-unreal", "version": "1.0.0" }
+                }
+            })
+            .to_string(),
+        ),
+        "notifications/initialized" => ("202 Accepted", "application/json", String::new()),
+        _ if incoming_sid != Some(session_id) => (
+            "404 Not Found",
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": "Session not found" }
+            })
+            .to_string(),
+        ),
+        "tools/list" => (
+            "200 OK",
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "get_level_actors",
+                            "description": "List actors in current UE level",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "filter": { "type": "string" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+        "tools/call" => {
+            let filter = body["params"]["arguments"]["filter"]
+                .as_str()
+                .unwrap_or("all");
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": format!("actors(session={session_id}, filter={filter})")
+                    }]
+                }
+            });
+            (
+                "200 OK",
+                "text/event-stream",
+                format!("event: message\ndata: {payload}\n\n"),
+            )
+        }
+        _ => (
+            "200 OK",
+            "application/json",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            })
+            .to_string(),
+        ),
+    }
+}
+
+async fn handle_mock_connection(mut stream: TcpStream, session_id: &'static str) {
+    let mut buf = vec![0u8; 16384];
+    let n = match stream.read(&mut buf).await {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let mut parts = req_str.splitn(2, "\r\n\r\n");
+    let headers_str = parts.next().unwrap_or("");
+    let body_str = parts.next().unwrap_or("");
+
+    let incoming_sid = headers_str.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("mcp-session-id")
+            .then(|| v.trim().to_string())
+    });
+
+    let Ok(body) = serde_json::from_str::<Value>(body_str.trim()) else {
+        return;
+    };
+    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let id = body.get("id");
+
+    let (status, content_type, resp_body) =
+        build_mock_response(method, id, &body, incoming_sid.as_deref(), session_id);
+
+    let http_resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Mcp-Session-Id: {session_id}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(http_resp.as_bytes()).await;
+}
+
 async fn spawn_mock_http_mcp(
     port: u16,
     session_id: &'static str,
-) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+) -> Result<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let (tx, mut rx) = oneshot::channel::<()>();
 
     let handle = tokio::spawn(async move {
@@ -23,142 +150,22 @@ async fn spawn_mock_http_mcp(
             tokio::select! {
                 _ = &mut rx => break,
                 accept = listener.accept() => {
-                    let Ok((mut stream, _)) = accept else { break };
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 16384];
-                        let n = match stream.read(&mut buf).await {
-                            Ok(n) if n > 0 => n,
-                            _ => return,
-                        };
-                        let req_str = String::from_utf8_lossy(&buf[..n]);
-                        let mut parts = req_str.splitn(2, "\r\n\r\n");
-                        let headers_str = parts.next().unwrap_or("");
-                        let body_str = parts.next().unwrap_or("");
-
-                        let mut incoming_sid: Option<String> = None;
-                        for line in headers_str.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("mcp-session-id") {
-                                    incoming_sid = Some(v.trim().to_string());
-                                }
-                            }
-                        }
-
-                        let body: Value = match serde_json::from_str(body_str.trim()) {
-                            Ok(v) => v,
-                            Err(_) => return,
-                        };
-                        let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                        let id = body.get("id").cloned();
-
-                        let (status, content_type, resp_body) = match method {
-                            "initialize" => (
-                                "200 OK",
-                                "application/json",
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "protocolVersion": "2025-03-26",
-                                        "capabilities": { "tools": {} },
-                                        "serverInfo": { "name": "mock-unreal", "version": "1.0.0" }
-                                    }
-                                })
-                                .to_string(),
-                            ),
-                            "notifications/initialized" => {
-                                ("202 Accepted", "application/json", String::new())
-                            }
-                            _ if incoming_sid.as_deref() != Some(session_id) => (
-                                "404 Not Found",
-                                "application/json",
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": { "code": -32000, "message": "Session not found" }
-                                })
-                                .to_string(),
-                            ),
-                            "tools/list" => (
-                                "200 OK",
-                                "application/json",
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "tools": [
-                                            {
-                                                "name": "get_level_actors",
-                                                "description": "List actors in current UE level",
-                                                "inputSchema": {
-                                                    "type": "object",
-                                                    "properties": {
-                                                        "filter": { "type": "string" }
-                                                    }
-                                                }
-                                            }
-                                        ]
-                                    }
-                                })
-                                .to_string(),
-                            ),
-                            "tools/call" => {
-                                let filter = body["params"]["arguments"]["filter"]
-                                    .as_str()
-                                    .unwrap_or("all");
-                                let payload = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "content": [{
-                                            "type": "text",
-                                            "text": format!("actors(session={session_id}, filter={filter})")
-                                        }]
-                                    }
-                                });
-                                (
-                                    "200 OK",
-                                    "text/event-stream",
-                                    format!("event: message\ndata: {payload}\n\n"),
-                                )
-                            }
-                            _ => (
-                                "200 OK",
-                                "application/json",
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": { "code": -32601, "message": "Method not found" }
-                                })
-                                .to_string(),
-                            ),
-                        };
-
-                        let http_resp = format!(
-                            "HTTP/1.1 {status}\r\n\
-                             Content-Type: {content_type}\r\n\
-                             Mcp-Session-Id: {session_id}\r\n\
-                             Content-Length: {}\r\n\
-                             Connection: close\r\n\r\n\
-                             {resp_body}",
-                            resp_body.len()
-                        );
-                        let _ = stream.write_all(http_resp.as_bytes()).await;
-                    });
+                    let Ok((stream, _)) = accept else { break };
+                    tokio::spawn(handle_mock_connection(stream, session_id));
                 }
             }
         }
     });
 
-    (tx, handle)
+    Ok((tx, handle))
 }
 
-fn pick_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+fn pick_free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
 }
 
-fn call_req(id: u64, tool_name: &str, args: Value) -> JsonRpcRequest {
+fn call_req(id: u64, tool_name: &str, args: &Value) -> JsonRpcRequest {
     JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id: Some(Value::from(id)),
@@ -170,11 +177,23 @@ fn call_req(id: u64, tool_name: &str, args: Value) -> JsonRpcRequest {
     }
 }
 
-#[tokio::test]
-async fn lazy_http_offline_then_boot_then_restart_then_shutdown() {
-    let port = pick_free_port();
-    let url = format!("http://127.0.0.1:{port}/mcp");
+async fn call_and_extract_text(
+    server: &ProxyServer,
+    id: u64,
+    tool_name: &str,
+    args: &Value,
+) -> Result<(bool, String)> {
+    let resp = server.handle_request(call_req(id, tool_name, args)).await;
+    let res = resp.result.context("missing JSON-RPC result")?;
+    let is_error = res["isError"].as_bool().unwrap_or(false);
+    let text = res["content"][0]["text"]
+        .as_str()
+        .context("missing content text")?
+        .to_string();
+    Ok((is_error, text))
+}
 
+fn create_test_proxy(url: String) -> Result<ProxyServer> {
     let mut servers = BTreeMap::new();
     servers.insert(
         "unreal-engine".to_string(),
@@ -193,110 +212,63 @@ async fn lazy_http_offline_then_boot_then_restart_then_shutdown() {
             tool_timeout_secs: Some(5),
         },
     );
+    let manager = Arc::new(ServerManager::from_configs(servers)?);
+    Ok(ProxyServer::new(manager))
+}
 
-    let manager = Arc::new(ServerManager::from_configs(servers).unwrap());
-    let server = ProxyServer::new(Arc::clone(&manager));
+#[tokio::test]
+async fn lazy_http_offline_then_boot_then_restart_then_shutdown() -> Result<()> {
+    let port = pick_free_port()?;
+    let server = create_test_proxy(format!("http://127.0.0.1:{port}/mcp"))?;
 
-    // 1. Proxy starts cleanly with server in "idle" state (no eager connect)
-    let list_resp = server.handle_request(call_req(1, "list_servers", json!({}))).await;
-    let list_text = list_resp.result.unwrap()["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let (is_err, list_text) = call_and_extract_text(&server, 1, "list_servers", &json!({})).await?;
+    assert!(!is_err);
     assert!(list_text.contains("\"status\": \"idle\""), "{list_text}");
 
-    // 2. Calling get_server_tools while Unreal is offline returns custom offlineHint
-    let offline_resp = server
-        .handle_request(call_req(
-            2,
-            "get_server_tools",
-            json!({ "server": "unreal-engine" }),
-        ))
-        .await;
-    let offline_res = offline_resp.result.unwrap();
-    assert_eq!(offline_res["isError"], true);
-    let err_text = offline_res["content"][0]["text"].as_str().unwrap();
-    assert!(
-        err_text.contains("Boot up Unreal Engine Editor first, then retry."),
-        "Expected offlineHint in error: {err_text}"
-    );
+    let get_unreal = json!({ "server": "unreal-engine" });
+    let (is_err, offline_text) =
+        call_and_extract_text(&server, 2, "get_server_tools", &get_unreal).await?;
+    assert!(is_err);
+    assert!(offline_text.contains("Boot up Unreal Engine Editor first, then retry."));
 
-    // 3. Boot mock Unreal mid-session -> get_server_tools immediately connects!
-    let (stop_v1, handle_v1) = spawn_mock_http_mcp(port, "session-v1").await;
+    let (stop_v1, handle_v1) = spawn_mock_http_mcp(port, "session-v1").await?;
 
-    let tools_resp = server
-        .handle_request(call_req(
-            3,
-            "get_server_tools",
-            json!({ "server": "unreal-engine" }),
-        ))
-        .await;
-    let tools_res = tools_resp.result.unwrap();
-    assert_eq!(tools_res["isError"], false);
-    assert!(tools_res["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("get_level_actors"));
+    let (is_err, tools_text) =
+        call_and_extract_text(&server, 3, "get_server_tools", &get_unreal).await?;
+    assert!(!is_err);
+    assert!(tools_text.contains("get_level_actors"));
 
-    // 4. Call tool on live session-v1 (SSE response)
-    let call_v1 = server
-        .handle_request(call_req(
-            4,
-            "call_server_tool",
-            json!({
-                "server": "unreal-engine",
-                "name": "get_level_actors",
-                "arguments": { "filter": "StaticMesh" }
-            }),
-        ))
-        .await;
-    let v1_text = call_v1.result.unwrap()["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let call_static_mesh = json!({
+        "server": "unreal-engine",
+        "name": "get_level_actors",
+        "arguments": { "filter": "StaticMesh" }
+    });
+    let (is_err, v1_text) =
+        call_and_extract_text(&server, 4, "call_server_tool", &call_static_mesh).await?;
+    assert!(!is_err);
     assert_eq!(v1_text, "actors(session=session-v1, filter=StaticMesh)");
 
-    // 5. Restart mock Unreal with a NEW session ID -> old session-v1 gets 404, proxy transparently recovers!
     let _ = stop_v1.send(());
     let _ = handle_v1.await;
-    let (stop_v2, handle_v2) = spawn_mock_http_mcp(port, "session-v2").await;
+    let (stop_v2, handle_v2) = spawn_mock_http_mcp(port, "session-v2").await?;
 
-    let call_v2 = server
-        .handle_request(call_req(
-            5,
-            "call_server_tool",
-            json!({
-                "server": "unreal-engine",
-                "name": "get_level_actors",
-                "arguments": { "filter": "Light" }
-            }),
-        ))
-        .await;
-    let v2_text = call_v2.result.unwrap()["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let call_light = json!({
+        "server": "unreal-engine",
+        "name": "get_level_actors",
+        "arguments": { "filter": "Light" }
+    });
+    let (is_err, v2_text) =
+        call_and_extract_text(&server, 5, "call_server_tool", &call_light).await?;
+    assert!(!is_err);
     assert_eq!(v2_text, "actors(session=session-v2, filter=Light)");
 
-    // 6. Shut down mock Unreal -> next call fails cleanly with offlineHint
     let _ = stop_v2.send(());
     let _ = handle_v2.await;
 
-    let dead_resp = server
-        .handle_request(call_req(
-            6,
-            "call_server_tool",
-            json!({
-                "server": "unreal-engine",
-                "name": "get_level_actors",
-                "arguments": {}
-            }),
-        ))
-        .await;
-    let dead_res = dead_resp.result.unwrap();
-    assert_eq!(dead_res["isError"], true);
-    assert!(dead_res["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Boot up Unreal Engine Editor first, then retry."));
+    let (is_err, dead_text) =
+        call_and_extract_text(&server, 6, "call_server_tool", &call_light).await?;
+    assert!(is_err);
+    assert!(dead_text.contains("Boot up Unreal Engine Editor first, then retry."));
+
+    Ok(())
 }

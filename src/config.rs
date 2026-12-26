@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
@@ -18,51 +18,38 @@ pub struct ProxyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
-    /// Short description shown to agents so they know when to use this server.
     pub description: String,
 
-    /// Optional message returned to agents when the server cannot be reached
-    /// (e.g., instructing the agent to boot up the host editor first).
     #[serde(default)]
     pub offline_hint: Option<String>,
 
-    /// Optional explicit transport type ("stdio" or "http"). Inferred from `url` vs `command` if omitted.
     #[serde(rename = "type", default)]
     pub transport_type: Option<String>,
 
-    /// Stdio executable command.
     #[serde(default)]
     pub command: Option<String>,
 
-    /// Stdio command arguments.
     #[serde(default)]
     pub args: Vec<String>,
 
-    /// Extra environment variables for stdio processes.
     #[serde(default)]
     pub env: HashMap<String, String>,
 
-    /// Working directory for stdio processes.
     #[serde(default)]
     pub cwd: Option<String>,
 
-    /// Streamable HTTP endpoint URL.
     #[serde(default)]
     pub url: Option<String>,
 
-    /// Extra HTTP headers.
     #[serde(default)]
     pub headers: HashMap<String, String>,
 
-    /// Whether this server is enabled (defaults to true).
     #[serde(default = "default_true")]
     pub enabled: bool,
 
-    /// Timeout in seconds for connecting + MCP initialize handshake.
     #[serde(default)]
     pub connect_timeout_secs: Option<u64>,
 
-    /// Timeout in seconds for individual tool calls.
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
 }
@@ -81,7 +68,7 @@ pub enum ResolvedTransport {
     },
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -93,7 +80,7 @@ impl ServerConfig {
             .map(|t| t.trim().to_ascii_lowercase());
 
         match explicit.as_deref() {
-            Some("http") | Some("streamable-http") | Some("streamable_http") => {
+            Some("http" | "streamable-http" | "streamable_http") => {
                 let url = self
                     .url
                     .as_deref()
@@ -113,14 +100,20 @@ impl ServerConfig {
                         format!("Server '{server_name}' is stdio but missing 'command'")
                     })?;
                 Ok(ResolvedTransport::Stdio {
-                    command: expand_env(command),
-                    args: self.args.iter().map(|a| expand_env(a)).collect(),
+                    command: expand_path(&expand_env(command)),
+                    args: self
+                        .args
+                        .iter()
+                        .map(|a| expand_path(&expand_env(a)))
+                        .collect(),
                     env: expand_env_map(&self.env),
-                    cwd: self.cwd.as_deref().map(expand_env),
+                    cwd: self.cwd.as_deref().map(|d| expand_path(&expand_env(d))),
                 })
             }
             Some(other) => {
-                bail!("Server '{server_name}' has unsupported transport type '{other}' (expected 'stdio' or 'http')")
+                bail!(
+                    "Server '{server_name}' has unsupported transport type '{other}' (expected 'stdio' or 'http')"
+                )
             }
             None => {
                 if let Some(url) = self.url.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -132,18 +125,25 @@ impl ServerConfig {
                     self.command.as_deref().filter(|s| !s.trim().is_empty())
                 {
                     Ok(ResolvedTransport::Stdio {
-                        command: expand_env(command),
-                        args: self.args.iter().map(|a| expand_env(a)).collect(),
+                        command: expand_path(&expand_env(command)),
+                        args: self
+                            .args
+                            .iter()
+                            .map(|a| expand_path(&expand_env(a)))
+                            .collect(),
                         env: expand_env_map(&self.env),
-                        cwd: self.cwd.as_deref().map(expand_env),
+                        cwd: self.cwd.as_deref().map(|d| expand_path(&expand_env(d))),
                     })
                 } else {
-                    bail!("Server '{server_name}' must specify either 'url' (http) or 'command' (stdio)")
+                    bail!(
+                        "Server '{server_name}' must specify either 'url' (http) or 'command' (stdio)"
+                    )
                 }
             }
         }
     }
 
+    #[must_use]
     pub fn connect_timeout(&self) -> Duration {
         let default = if self.url.is_some() {
             DEFAULT_HTTP_CONNECT_TIMEOUT_SECS
@@ -153,6 +153,7 @@ impl ServerConfig {
         Duration::from_secs(self.connect_timeout_secs.unwrap_or(default).max(1))
     }
 
+    #[must_use]
     pub fn tool_timeout(&self) -> Duration {
         Duration::from_secs(
             self.tool_timeout_secs
@@ -161,18 +162,28 @@ impl ServerConfig {
         )
     }
 
+    #[must_use]
     pub fn offline_guidance(&self, server_name: &str) -> String {
-        if let Some(hint) = self.offline_hint.as_deref().filter(|s| !s.trim().is_empty()) {
-            hint.trim().to_string()
-        } else if let Some(url) = self.url.as_deref() {
-            format!(
-                "Server '{server_name}' ({url}) is not reachable. Ensure the host application is running with its MCP server enabled, then retry."
+        self.offline_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(
+                || {
+                    self.url.as_deref().map_or_else(
+                        || {
+                            format!(
+                                "Server '{server_name}' could not be started or connected. Verify its command/environment and host application, then retry."
+                            )
+                        },
+                        |url| {
+                            format!(
+                                "Server '{server_name}' ({url}) is not reachable. Ensure the host application is running with its MCP server enabled, then retry."
+                            )
+                        },
+                    )
+                },
+                |hint| hint.trim().to_string(),
             )
-        } else {
-            format!(
-                "Server '{server_name}' could not be started or connected. Verify its command/environment and host application, then retry."
-            )
-        }
     }
 }
 
@@ -191,8 +202,7 @@ pub fn load_config(path: &Path) -> Result<ProxyConfig> {
     Ok(config)
 }
 
-/// Expands `${VAR}` references using current process environment variables.
-/// Undefined variables are preserved verbatim so literal `${...}` values aren't silently eaten.
+#[must_use]
 pub fn expand_env(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -210,7 +220,7 @@ pub fn expand_env(input: &str) -> String {
                 if let Ok(val) = std::env::var(var_name) {
                     out.push_str(&val);
                 } else {
-                    out.push_str(&rest[start..start + 2 + end + 1]);
+                    out.push_str(&rest[start..=(start + 2 + end)]);
                 }
                 rest = &after_open[end + 1..];
                 continue;
@@ -230,22 +240,51 @@ fn expand_env_map(map: &HashMap<String, String>) -> HashMap<String, String> {
         .collect()
 }
 
+#[must_use]
+pub fn expand_path(input: &str) -> String {
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let mut path = PathBuf::from(home);
+            path.push(rest);
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    input.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn expands_defined_env_vars_and_preserves_unknown() {
-        std::env::set_var("EMP_TEST_VAR", "hello");
-        assert_eq!(
-            expand_env("prefix-${EMP_TEST_VAR}-${EMP_UNDEFINED_XYZ}"),
-            "prefix-hello-${EMP_UNDEFINED_XYZ}"
+    fn expands_leading_tilde_path() {
+        let expanded = expand_path("~/.config/ephemeral-mcp-proxy/config.json");
+        assert!(
+            !expanded.starts_with("~/"),
+            "expected tilde expansion: {expanded}"
         );
-        std::env::remove_var("EMP_TEST_VAR");
+        assert!(expanded.ends_with("config.json"));
+        assert_eq!(expand_path("--yes"), "--yes");
     }
 
     #[test]
-    fn infers_http_and_stdio_transports() {
+    fn expands_defined_env_vars_and_preserves_unknown() {
+        let existing_var = if std::env::var_os("HOME").is_some() {
+            "HOME"
+        } else {
+            "USERPROFILE"
+        };
+        let expected_val = std::env::var(existing_var).unwrap_or_default();
+        let input = format!("prefix-${{{existing_var}}}-${{EMP_UNDEFINED_XYZ_999}}");
+        let expected = format!("prefix-{expected_val}-${{EMP_UNDEFINED_XYZ_999}}");
+        assert_eq!(expand_env(&input), expected);
+    }
+
+    #[test]
+    fn infers_http_and_stdio_transports() -> Result<()> {
         let json = r#"{
             "mcpServers": {
                 "unreal": {
@@ -261,18 +300,19 @@ mod tests {
                 }
             }
         }"#;
-        let cfg: ProxyConfig = serde_json::from_str(json).unwrap();
+        let cfg: ProxyConfig = serde_json::from_str(json)?;
         assert!(matches!(
-            cfg.mcp_servers["unreal"].resolve_transport("unreal").unwrap(),
+            cfg.mcp_servers["unreal"].resolve_transport("unreal")?,
             ResolvedTransport::Http { .. }
         ));
         assert!(matches!(
-            cfg.mcp_servers["godot"].resolve_transport("godot").unwrap(),
+            cfg.mcp_servers["godot"].resolve_transport("godot")?,
             ResolvedTransport::Stdio { .. }
         ));
         assert_eq!(
             cfg.mcp_servers["unreal"].offline_guidance("unreal"),
             "Boot Unreal first"
         );
+        Ok(())
     }
 }
