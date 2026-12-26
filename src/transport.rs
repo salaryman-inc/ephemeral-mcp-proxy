@@ -445,9 +445,9 @@ fn kill_process_tree(pid: u32, _force: bool) {
 #[cfg(unix)]
 fn kill_process_tree(pid: u32, force: bool) {
     let signal = if force { "KILL" } else { "TERM" };
-    let pgid = format!("-{pid}");
+    let target_group = format!("-{pid}");
     let _ = std::process::Command::new("kill")
-        .args(["-s", signal, "--", &pgid])
+        .args(["-s", signal, "--", &target_group])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
